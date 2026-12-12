@@ -182,6 +182,10 @@ To build the DATUM Gateway Docker image:
 docker build -t datum_gateway .
 ```
 
+To include Stratum V2 (see above), add `--build-arg ENABLE_SV2=ON`. The image then
+builds the libsecp256k1 it needs, and you publish the `stratum_v2` `listen_port` as
+well, for example `-p 23336:23336`.
+
 ### Running the Container
 
 To run the DATUM Gateway container:
