@@ -46,6 +46,7 @@
 #include <curl/curl.h>
 #include <stdatomic.h>
 #include <signal.h>
+#include <sodium.h>
 
 #include "datum_gateway.h"
 #include "datum_jsonrpc.h"
@@ -157,6 +158,27 @@ bool datum_gbt_rules_want_blake2b(json_t *gbt) {
 	return false;
 }
 
+bool datum_template_local_xor_setup(T_DATUM_TEMPLATE_DATA *p, bool enable) {
+	static const unsigned char null_key[16] = {0};
+	
+	if (!p) return false;
+	sodium_memzero(p->local_xor_key, sizeof(p->local_xor_key));
+	memset(p->local_xor_key_hash, 0, sizeof(p->local_xor_key_hash));
+	p->local_xor_enabled = false;
+	if (!enable) return true;
+	
+	// A null key disables the mask in consensus, so never use one.
+	do {
+		randombytes_buf(p->local_xor_key, sizeof(p->local_xor_key));
+	} while (!sodium_memcmp(p->local_xor_key, null_key, sizeof(null_key)));
+	if (!datum_blake2b_xor_key_hash(p->local_xor_key_hash, p->local_xor_key)) {
+		sodium_memzero(p->local_xor_key, sizeof(p->local_xor_key));
+		return false;
+	}
+	p->local_xor_enabled = true;
+	return true;
+}
+
 T_DATUM_TEMPLATE_DATA *get_next_template_ptr(void) {
 	T_DATUM_TEMPLATE_DATA *p;
 	
@@ -165,6 +187,9 @@ T_DATUM_TEMPLATE_DATA *get_next_template_ptr(void) {
 	p = &template_data[next_template_index];
 	
 	datum_template_clear(p);
+	if (!datum_template_local_xor_setup(p, datum_config.mining_solo_xor_mask)) {
+		DLOG_ERROR("Could not set up the local XOR key; local work on this template is not masked");
+	}
 	p->generation = next_template_generation++;
 	if (!next_template_generation) next_template_generation = 1;
 	

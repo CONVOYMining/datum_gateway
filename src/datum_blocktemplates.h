@@ -167,6 +167,12 @@ typedef struct {
 	// Internal token is the compact wire slot plus one.
 	uint8_t		abw_assignment_id;
 	uint8_t		xor_key_hash[32];
+	// Local (non-DATUM) work: XOR key held by this gateway only. Hashers get
+	// the key hash inside the header commitment and cannot tell a block from
+	// a share. Decided once per template so notify and submit always agree.
+	bool		local_xor_enabled;
+	uint8_t		local_xor_key[16];
+	uint8_t		local_xor_key_hash[32];
 	
 	char		bits[9]; //
 	char		dummy[7]; // unused, possibly for alignment
@@ -198,6 +204,7 @@ extern const char *datum_blocktemplates_error;
 int datum_template_init(void);
 bool datum_gbt_rules_want_blake2b(json_t *gbt);
 T_DATUM_TEMPLATE_DATA *datum_gbt_parser(json_t *gbt);
+bool datum_template_local_xor_setup(T_DATUM_TEMPLATE_DATA *p, bool enable);
 bool datum_blocktemplates_abw_ready(T_DATUM_TEMPLATE_DATA *block_template,
 	bool datum_active, bool abw_required);
 void *datum_gateway_template_thread(void *args);

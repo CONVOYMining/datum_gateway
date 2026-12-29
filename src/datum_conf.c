@@ -135,6 +135,9 @@ const T_DATUM_CONFIG_ITEM datum_config_options[] = {
 	{ .var_type = DATUM_CONF_BOOL, 		.category = "mining", 		.name = "abw_verify_all_shares_on_disclosure",	.description = "Retain ABW proofs until key disclosure and alarm if the pool ignored a block",
 		.example_default = true,
 		.required = false, .ptr = &datum_config.mining_abw_verify_all_shares_on_disclosure, 	.default_bool = true },
+	{ .var_type = DATUM_CONF_BOOL, 		.category = "mining", 		.name = "solo_xor_mask",	.description = "Mask local (non-pool) BLAKE2b work with a per-template XOR key held by this gateway, so hashers cannot tell a block from a share",
+		.example_default = true,
+		.required = false, .ptr = &datum_config.mining_solo_xor_mask, 	.default_bool = true },
 	
 	// API/dashboard
 	{ .var_type = DATUM_CONF_STRING, 	.category = "api",	 		.name = "admin_password",			.description = "API password for actions/changes (username 'admin'; disabled if blank)",

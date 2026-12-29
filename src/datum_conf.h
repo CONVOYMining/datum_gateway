@@ -137,6 +137,7 @@ typedef struct {
 	char mining_save_submitblocks_dir[256];
 	bool mining_allow_hasher_time_rolling;
 	bool mining_abw_verify_all_shares_on_disclosure;
+	bool mining_solo_xor_mask;
 	int coinbase_unique_id;
 	
 	char api_admin_password[72];
