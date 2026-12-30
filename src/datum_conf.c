@@ -96,6 +96,12 @@ const T_DATUM_CONFIG_ITEM datum_config_options[] = {
 		.required = false, .ptr = &datum_config.stratum_v1_max_clients, 				.default_int = 1024 },
 	{ .var_type = DATUM_CONF_INT, 		.category = "stratum", 		.name = "trust_proxy",		.description = "Enable support for the PROXY protocol, trusting up to the specified number of levels deep of proxies (-1 to disable entirely)",
 		.required = false, .ptr = &datum_config.stratum_v1_trust_proxy, 	.default_int = -1 },
+	{ .var_type = DATUM_CONF_INT, 		.category = "stratum", 		.name = "listen_backlog",			.description = "Pending connection queue length for the Stratum listener (1-65535; the kernel may cap it at net.core.somaxconn)",
+		.required = false, .ptr = &datum_config.stratum_v1_listen_backlog, 			.default_int = 1024 },
+	{ .var_type = DATUM_CONF_INT, 		.category = "stratum", 		.name = "max_clients_per_ip",		.description = "Maximum concurrent Stratum connections from one IPv4 address or IPv6 /64 (0 disables). Counts the connecting address, so with trust_proxy it counts the proxy",
+		.required = false, .ptr = &datum_config.stratum_v1_max_clients_per_ip, 		.default_int = 0 },
+	{ .var_type = DATUM_CONF_STRING_ARRAY, 	.category = "stratum", 	.name = "max_clients_per_ip_exempt",	.description = "Array of IP addresses or CIDR ranges not subject to max_clients_per_ip (eg, \"192.168.0.0/16\", \"2001:db8::/32\")",
+		.required = false, .ptr = datum_config.stratum_v1_max_clients_per_ip_exempt[0],	.max_string_len = sizeof(*datum_config.stratum_v1_max_clients_per_ip_exempt) },
 	{ .var_type = DATUM_CONF_DIFFICULTY, .category = "stratum", 		.name = "vardiff_min",				.description = "Work difficulty floor (integer or quoted decimal with SI suffix)",
 		.required = false, .ptr = &datum_config.stratum_v1_vardiff_min, 				.default_int = 1024 },
 	{ .var_type = DATUM_CONF_INT, 		.category = "stratum", 		.name = "vardiff_target_shares_min",.description = "Adjust work difficulty to target this many shares per minute",
@@ -719,6 +725,10 @@ int datum_read_config(const char *conffile) {
 		return 0;
 	}
 	
+	if (!datum_config_check_stratum_conn_limits(&datum_config)) {
+		return 0;
+	}
+	
 	if (datum_config.stratum_v1_max_clients > (datum_config.stratum_v1_max_clients_per_thread*datum_config.stratum_v1_max_threads)) {
 		DLOG_FATAL("Stratum server configuration error. Max clients too high for thread settings");
 		return 0;
@@ -753,12 +763,38 @@ int datum_read_config(const char *conffile) {
 	return 1;
 }
 
+bool datum_config_check_stratum_conn_limits(const global_config_t * const cfg) {
+	if (cfg->stratum_v1_listen_backlog < 1 || cfg->stratum_v1_listen_backlog > 65535) {
+		DLOG_FATAL("Stratum server stratum.listen_backlog must be between 1 and 65535 (suggest 1024)");
+		return false;
+	}
+	
+	if (cfg->stratum_v1_max_clients_per_ip < 0) {
+		DLOG_FATAL("Stratum server stratum.max_clients_per_ip cannot be negative (0 disables)");
+		return false;
+	}
+	
+	for (size_t i = 0; i < DATUM_CONFIG_MAX_ARRAY_ENTRIES && cfg->stratum_v1_max_clients_per_ip_exempt[i][0]; ++i) {
+		struct datum_ip_cidr cidr;
+		if (!datum_ip_cidr_parse(cfg->stratum_v1_max_clients_per_ip_exempt[i], &cidr)) {
+			DLOG_FATAL("Stratum server stratum.max_clients_per_ip_exempt entry \"%s\" is not an IP address or CIDR range", cfg->stratum_v1_max_clients_per_ip_exempt[i]);
+			return false;
+		}
+	}
+	
+	return true;
+}
+
 void datum_conf_check_warnings(void) {
 #ifndef ENABLE_API
 	if (datum_config.api_listen_port) {
 		DLOG_WARN("API is enabled in configuration, but this build was compiled without API support");
 	}
 #endif
+	
+	if (datum_config.stratum_v1_max_clients_per_ip_exempt[0][0] && datum_config.stratum_v1_max_clients_per_ip <= 0) {
+		DLOG_WARN("stratum.max_clients_per_ip_exempt is set, but stratum.max_clients_per_ip is disabled");
+	}
 	
 	if (roundDownToPowerOfTwo_64(datum_config.stratum_v1_vardiff_min) != datum_config.stratum_v1_vardiff_min) {
 		const int nv = roundDownToPowerOfTwo_64(datum_config.stratum_v1_vardiff_min);

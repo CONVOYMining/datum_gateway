@@ -172,6 +172,22 @@ void *datum_stratum_v1_socket_server(void *arg) {
 	app->max_clients_thread = datum_config.stratum_v1_max_clients_per_thread;
 	app->max_threads = datum_config.stratum_v1_max_threads;
 	app->max_clients = datum_config.stratum_v1_max_clients;
+	app->listen_backlog = datum_config.stratum_v1_listen_backlog;
+	
+	if (datum_config.stratum_v1_max_clients_per_ip > 0) {
+		struct datum_ip_cidr exempt[DATUM_CONFIG_MAX_ARRAY_ENTRIES];
+		size_t exempt_n = 0;
+		for (i = 0; i < DATUM_CONFIG_MAX_ARRAY_ENTRIES && datum_config.stratum_v1_max_clients_per_ip_exempt[i][0]; ++i) {
+			// already validated when reading the config
+			if (datum_ip_cidr_parse(datum_config.stratum_v1_max_clients_per_ip_exempt[i], &exempt[exempt_n])) ++exempt_n;
+		}
+		// +1: the listener counts a connection before the global max_clients check rejects it
+		if (!datum_ip_limiter_init(&app->ip_limiter, datum_config.stratum_v1_max_clients_per_ip, app->max_clients + 1, exempt, exempt_n)) {
+			DLOG_FATAL("Could not allocate memory for Stratum V1 server per-IP connection limits!");
+			panic_from_thread(__LINE__);
+			return NULL;
+		}
+	}
 	
 	// Our memory rationale here is to do as few dynamic allocations as possible.
 	// We'll also never give up this memory, so no heap fragmentation risk.
