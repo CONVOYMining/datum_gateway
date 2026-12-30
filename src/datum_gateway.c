@@ -89,6 +89,7 @@ void datum_conf_tests(void);
 void datum_parent_fetch_tests(void);
 void datum_pow_tests(void);
 void datum_protocol_tests(void);
+void datum_sockets_tests(void);
 void datum_stratum_dupes_tests(void);
 void datum_utils_tests(void);
 void datum_submitblock_tests(void);
@@ -121,6 +122,7 @@ static error_t parse_opt(int key, char *arg, struct argp_state *state) {
 			datum_parent_fetch_tests();
 			datum_pow_tests();
 			datum_protocol_tests();
+			datum_sockets_tests();
 			datum_stratum_dupes_tests();
 			datum_stratum_tests();
 			datum_submitblock_tests();

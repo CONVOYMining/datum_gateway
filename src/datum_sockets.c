@@ -95,6 +95,195 @@ int get_remote_ip(int fd, char *ip, size_t max_len) {
 	return 0;
 }
 
+bool datum_ip_cidr_parse(const char * const s, struct datum_ip_cidr * const out) {
+	char host[INET6_ADDRSTRLEN];
+	const char * const slash = strchr(s, '/');
+	const size_t host_len = slash ? (size_t)(slash - s) : strlen(s);
+	if (host_len == 0 || host_len >= sizeof(host)) return false;
+	memcpy(host, s, host_len);
+	host[host_len] = '\0';
+	
+	unsigned int max_prefix;
+	struct in_addr a4;
+	if (inet_pton(AF_INET, host, &a4) == 1) {
+		memset(out->addr, 0, 10);
+		out->addr[10] = out->addr[11] = 0xff;
+		memcpy(&out->addr[12], &a4, 4);
+		max_prefix = 32;
+	} else if (inet_pton(AF_INET6, host, out->addr) == 1) {
+		max_prefix = 128;
+	} else {
+		return false;
+	}
+	
+	unsigned int prefix = max_prefix;
+	if (slash) {
+		const char *p = &slash[1];
+		if (!*p) return false;
+		prefix = 0;
+		for ( ; *p; ++p) {
+			if (*p < '0' || *p > '9') return false;
+			prefix = (prefix * 10) + (unsigned int)(*p - '0');
+			if (prefix > max_prefix) return false;
+		}
+	}
+	out->prefix_len = (max_prefix == 32) ? (prefix + 96) : prefix;
+	return true;
+}
+
+bool datum_ip_cidr_match(const struct datum_ip_cidr * const cidr, const uint8_t addr[16]) {
+	const unsigned int full_bytes = cidr->prefix_len / 8;
+	const unsigned int rem_bits = cidr->prefix_len % 8;
+	if (memcmp(cidr->addr, addr, full_bytes)) return false;
+	if (rem_bits) {
+		const uint8_t mask = (uint8_t)(0xff << (8 - rem_bits));
+		if ((cidr->addr[full_bytes] ^ addr[full_bytes]) & mask) return false;
+	}
+	return true;
+}
+
+bool datum_ip_from_sockaddr(const struct sockaddr * const sa, uint8_t out[16]) {
+	if (sa->sa_family == AF_INET) {
+		const struct sockaddr_in * const s = (const struct sockaddr_in *)sa;
+		memset(out, 0, 10);
+		out[10] = out[11] = 0xff;
+		memcpy(&out[12], &s->sin_addr, 4);
+		return true;
+	} else if (sa->sa_family == AF_INET6) {
+		const struct sockaddr_in6 * const s = (const struct sockaddr_in6 *)sa;
+		memcpy(out, &s->sin6_addr, 16);
+		return true;
+	}
+	return false;
+}
+
+static bool datum_ip_is_v4(const uint8_t addr[16]) {
+	static const uint8_t v4mapped_prefix[12] = { 0,0,0,0, 0,0,0,0, 0,0,0xff,0xff };
+	return !memcmp(addr, v4mapped_prefix, sizeof(v4mapped_prefix));
+}
+
+void datum_ip_limit_key(const uint8_t addr[16], uint8_t key[16]) {
+	// IPv4 counts per address; IPv6 per /64, since a single host usually controls a whole /64
+	memcpy(key, addr, 16);
+	if (!datum_ip_is_v4(addr)) memset(&key[8], 0, 8);
+}
+
+static size_t datum_ip_key_hash(const uint8_t key[16]) {
+	// FNV-1a
+	uint64_t h = 0xcbf29ce484222325ULL;
+	for (int i = 0; i < 16; ++i) {
+		h ^= key[i];
+		h *= 0x100000001b3ULL;
+	}
+	return (size_t)(h ^ (h >> 32));
+}
+
+bool datum_ip_limiter_init(struct datum_ip_limiter * const lim, const int limit, const size_t max_entries, const struct datum_ip_cidr * const exempt, const size_t exempt_n) {
+	memset(lim, 0, sizeof(*lim));
+	if (limit <= 0) return true;
+	
+	// Load factor stays at or below 1/2: at most max_entries keys are held at once
+	size_t slots_n = 16;
+	while (slots_n < max_entries * 2) slots_n <<= 1;
+	
+	lim->slots = calloc(slots_n, sizeof(*lim->slots));
+	if (!lim->slots) return false;
+	if (exempt_n) {
+		lim->exempt = calloc(exempt_n, sizeof(*lim->exempt));
+		if (!lim->exempt) {
+			free(lim->slots);
+			lim->slots = NULL;
+			return false;
+		}
+		memcpy(lim->exempt, exempt, exempt_n * sizeof(*exempt));
+	}
+	if (pthread_mutex_init(&lim->lock, NULL)) {
+		free(lim->slots);
+		free(lim->exempt);
+		memset(lim, 0, sizeof(*lim));
+		return false;
+	}
+	lim->slots_mask = slots_n - 1;
+	lim->exempt_n = exempt_n;
+	lim->limit = limit;
+	return true;
+}
+
+// Returns 1 if counted (key_out set; release later), 0 if not limited, -1 if the limit is reached
+int datum_ip_limiter_acquire(struct datum_ip_limiter * const lim, const uint8_t addr[16], uint8_t key_out[16], unsigned int * const count_out) {
+	if (lim->limit <= 0) return 0;
+	
+	for (size_t i = 0; i < lim->exempt_n; ++i) {
+		if (datum_ip_cidr_match(&lim->exempt[i], addr)) return 0;
+	}
+	
+	datum_ip_limit_key(addr, key_out);
+	
+	int rv;
+	pthread_mutex_lock(&lim->lock);
+	size_t i = datum_ip_key_hash(key_out) & lim->slots_mask;
+	for (size_t probes = 0; ; ++probes) {
+		struct datum_ip_count * const slot = &lim->slots[i];
+		if (!slot->count) {
+			if (probes > lim->slots_mask) {
+				// Should be impossible, as the table is sized for every connection
+				rv = -1;
+				break;
+			}
+			memcpy(slot->key, key_out, 16);
+			slot->count = 1;
+			if (count_out) *count_out = 1;
+			rv = 1;
+			break;
+		}
+		if (!memcmp(slot->key, key_out, 16)) {
+			if (count_out) *count_out = slot->count;
+			if (slot->count >= (unsigned int)lim->limit) {
+				rv = -1;
+			} else {
+				++slot->count;
+				if (count_out) *count_out = slot->count;
+				rv = 1;
+			}
+			break;
+		}
+		i = (i + 1) & lim->slots_mask;
+	}
+	pthread_mutex_unlock(&lim->lock);
+	return rv;
+}
+
+void datum_ip_limiter_release(struct datum_ip_limiter * const lim, const uint8_t key[16]) {
+	if (!lim->slots) return;
+	
+	pthread_mutex_lock(&lim->lock);
+	size_t i = datum_ip_key_hash(key) & lim->slots_mask;
+	for (size_t probes = 0; probes <= lim->slots_mask; ++probes) {
+		struct datum_ip_count * const slot = &lim->slots[i];
+		if (!slot->count) break; // not found; should not happen
+		if (memcmp(slot->key, key, 16)) {
+			i = (i + 1) & lim->slots_mask;
+			continue;
+		}
+		if (--slot->count) break;
+		
+		// Slot freed: shift later entries of the probe run back (linear probing deletion)
+		size_t j = i;
+		for (;;) {
+			j = (j + 1) & lim->slots_mask;
+			if (!lim->slots[j].count) break;
+			const size_t home = datum_ip_key_hash(lim->slots[j].key) & lim->slots_mask;
+			const bool stays = (i <= j) ? (i < home && home <= j) : (i < home || home <= j);
+			if (stays) continue;
+			lim->slots[i] = lim->slots[j];
+			lim->slots[j].count = 0;
+			i = j;
+		}
+		break;
+	}
+	pthread_mutex_unlock(&lim->lock);
+}
+
 void *datum_threadpool_thread(void *arg) {
 	T_DATUM_THREAD_DATA *my = (T_DATUM_THREAD_DATA *)arg;
 	int i, nfds, n, cidx, j;
@@ -389,7 +578,7 @@ void clean_thread_data(T_DATUM_THREAD_DATA *d, T_DATUM_SOCKET_APP *app) {
 	d->app = app;
 }
 
-int assign_to_thread(T_DATUM_SOCKET_APP *app, int fd) {
+int assign_to_thread(T_DATUM_SOCKET_APP *app, int fd, const uint8_t * const ip_key) {
 	// Only one thread will be calling this function for a particular "app"
 	// under the current design.  Safe to assume that multiple clients will
 	// not cause overlap here.
@@ -540,6 +729,8 @@ int assign_to_thread(T_DATUM_SOCKET_APP *app, int fd) {
 	app->datum_threads[tid].client_data[cid].datum_thread = (void *)&app->datum_threads[tid];
 	app->datum_threads[tid].client_data[cid].in_buf = 0;
 	app->datum_threads[tid].client_data[cid].out_buf = 0;
+	app->datum_threads[tid].client_data[cid].ip_counted = (ip_key != NULL);
+	if (ip_key) memcpy(app->datum_threads[tid].client_data[cid].ip_key, ip_key, 16);
 	app->datum_threads[tid].has_new_clients = true;
 	
 	pthread_mutex_unlock(&app->datum_threads[tid].thread_data_lock);
@@ -669,6 +860,8 @@ void *datum_gateway_listener_thread(void *arg) {
 	bool rejecting_now = false;
 	uint64_t last_reject_msg_tsms = 0, curtime_tsms = 0;
 	uint64_t reject_count = 0;
+	uint64_t last_ip_reject_msg_tsms = 0;
+	uint64_t ip_reject_count = 0;
 	
 	T_DATUM_SOCKET_APP *app = (T_DATUM_SOCKET_APP *)arg;
 	
@@ -701,6 +894,10 @@ void *datum_gateway_listener_thread(void *arg) {
 	}
 	
 	app->datum_active_threads = 0;
+	
+	if (app->ip_limiter.limit > 0) {
+		DLOG_INFO("Limiting '%s' to %d concurrent connections per source address (%llu exempt ranges)", app->name, app->ip_limiter.limit, (unsigned long long)app->ip_limiter.exempt_n);
+	}
 	
 	size_t listen_socks_len = 2;
 	if (!datum_sockets_setup_listening_sockets("stratum", datum_config.stratum_v1_listen_addr, app->listen_port, app->listen_backlog, listen_socks, &listen_socks_len)) {
@@ -743,7 +940,9 @@ void *datum_gateway_listener_thread(void *arg) {
 		}
 		for (int n = 0; n < nfds; ++n) {
 			if (events[n].data.fd == listen_socks[0] || events[n].data.fd == listen_socks[1]) {
-				conn_sock = accept(events[n].data.fd, NULL, NULL);
+				struct sockaddr_storage peer;
+				socklen_t peer_len = sizeof(peer);
+				conn_sock = accept(events[n].data.fd, (struct sockaddr *)&peer, &peer_len);
 				if (conn_sock < 0) {
 					DLOG_ERROR("accept failed: %s", strerror(errno));
 					continue;
@@ -760,18 +959,41 @@ void *datum_gateway_listener_thread(void *arg) {
 					continue;
 				}
 				
+				uint8_t peer_ip[16], ip_key[16];
+				bool ip_counted = false;
+				if (app->ip_limiter.limit > 0 && datum_ip_from_sockaddr((struct sockaddr *)&peer, peer_ip)) {
+					unsigned int ip_count = 0;
+					const int r = datum_ip_limiter_acquire(&app->ip_limiter, peer_ip, ip_key, &ip_count);
+					if (r < 0) {
+						ip_reject_count++;
+						curtime_tsms = current_time_millis();
+						if ((curtime_tsms - last_ip_reject_msg_tsms) > 5000) {
+							char peer_str[DATUM_MAX_IP_LEN + 1];
+							get_remote_ip(conn_sock, peer_str, sizeof(peer_str));
+							DLOG_WARN("Rejecting connection from %s: %u connections already open from this source (stratum.max_clients_per_ip). (%llu connections rejected for this since last noted)", peer_str, ip_count, (unsigned long long)ip_reject_count);
+							last_ip_reject_msg_tsms = curtime_tsms;
+							ip_reject_count = 0;
+						}
+						close(conn_sock);
+						continue;
+					}
+					ip_counted = (r > 0);
+				}
+				
 				DLOG_DEBUG("Accepted socket to fd %d", conn_sock);
 				if (!datum_socket_setoptions(conn_sock)) {
 					DLOG_ERROR("datum_socket_setoptions failed for incoming connection on fd %d", conn_sock);
+					if (ip_counted) datum_ip_limiter_release(&app->ip_limiter, ip_key);
 					close(conn_sock);
 					continue;
 				}
 				
 				// assign socket to a thread
-				i = assign_to_thread(app, conn_sock);
+				i = assign_to_thread(app, conn_sock, ip_counted ? ip_key : NULL);
 				if (!i) {
 					// error finding a thread (too many connections?)
 					DLOG_DEBUG("Closing socket we couldn't assign %d", conn_sock);
+					if (ip_counted) datum_ip_limiter_release(&app->ip_limiter, ip_key);
 					close(conn_sock);
 				}
 			}

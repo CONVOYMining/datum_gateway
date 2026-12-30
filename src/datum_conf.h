@@ -119,6 +119,8 @@ typedef struct {
 	int stratum_v1_max_clients_per_thread;
 	int stratum_v1_trust_proxy;
 	int stratum_v1_listen_backlog;
+	int stratum_v1_max_clients_per_ip;
+	char stratum_v1_max_clients_per_ip_exempt[DATUM_CONFIG_MAX_ARRAY_ENTRIES][DATUM_MAX_SUBMIT_URL_LEN];
 	
 	int stratum_v1_vardiff_min;
 	int stratum_v1_vardiff_target_shares_min;
@@ -185,6 +187,8 @@ typedef struct {
 extern global_config_t datum_config;
 
 int datum_read_config(const char *conffile);
+int datum_config_parse_value(const T_DATUM_CONFIG_ITEM *c, json_t *item);
+bool datum_config_check_stratum_conn_limits(const global_config_t *cfg);
 void datum_conf_check_warnings(void);
 void datum_gateway_help(const char *argv0);
 void datum_gateway_example_conf(void);

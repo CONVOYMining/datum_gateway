@@ -41,8 +41,11 @@
 #endif
 
 #include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
 #include <pthread.h>
 
 typedef struct T_DATUM_THREAD_DATA T_DATUM_THREAD_DATA;
@@ -64,6 +67,28 @@ typedef void (*DATUM_ThreadPool_ClientNew_Func)(T_DATUM_CLIENT_DATA *);
 #define MAX_THREADS 64
 #define MAX_EVENTS (MAX_CLIENTS_THREAD*2)
 
+// An address or network, held as 16 bytes with IPv4 in IPv4-mapped IPv6 form
+struct datum_ip_cidr {
+	uint8_t addr[16];
+	unsigned int prefix_len;
+};
+
+struct datum_ip_count {
+	uint8_t key[16];
+	unsigned int count; // 0 = free slot
+};
+
+// Concurrent connections per source address (IPv4) or /64 (IPv6)
+// Shared by the listener (acquire) and every pool thread (release)
+struct datum_ip_limiter {
+	pthread_mutex_t lock;
+	struct datum_ip_count *slots;
+	size_t slots_mask;
+	int limit;
+	struct datum_ip_cidr *exempt;
+	size_t exempt_n;
+};
+
 typedef struct T_DATUM_CLIENT_DATA {
 	bool new_connection;
 	int fd;
@@ -82,6 +107,10 @@ typedef struct T_DATUM_CLIENT_DATA {
 	void *app_client_data;
 	
 	int proxy_line_read;
+	
+	// Counted against stratum.max_clients_per_ip under this key
+	bool ip_counted;
+	uint8_t ip_key[16];
 	
 	T_DATUM_THREAD_DATA *datum_thread;
 } T_DATUM_CLIENT_DATA;
@@ -118,6 +147,9 @@ typedef struct {
 	
 	// Pending connection queue length passed to listen()
 	int listen_backlog;
+	
+	// Concurrent connections allowed per source address (0 = unlimited)
+	struct datum_ip_limiter ip_limiter;
 	
 	// Memory allocated by the app before starting the listener for max_threads worth of thread data
 	// TODO: Dynamically allocate client_data and events
@@ -176,8 +208,16 @@ void *datum_gateway_listener_thread(void *arg);
 int datum_socket_send_string_to_client(T_DATUM_CLIENT_DATA *c, char *s);
 int datum_socket_send_chars_to_client(T_DATUM_CLIENT_DATA *c, char *s, int len);
 
-int assign_to_thread(T_DATUM_SOCKET_APP *app, int fd);
+int assign_to_thread(T_DATUM_SOCKET_APP *app, int fd, const uint8_t *ip_key);
 void *datum_threadpool_thread(void *arg);
+
+bool datum_ip_cidr_parse(const char *s, struct datum_ip_cidr *out);
+bool datum_ip_cidr_match(const struct datum_ip_cidr *cidr, const uint8_t addr[16]);
+bool datum_ip_from_sockaddr(const struct sockaddr *sa, uint8_t out[16]);
+void datum_ip_limit_key(const uint8_t addr[16], uint8_t key[16]);
+bool datum_ip_limiter_init(struct datum_ip_limiter *lim, int limit, size_t max_entries, const struct datum_ip_cidr *exempt, size_t exempt_n);
+int datum_ip_limiter_acquire(struct datum_ip_limiter *lim, const uint8_t addr[16], uint8_t key_out[16], unsigned int *count_out);
+void datum_ip_limiter_release(struct datum_ip_limiter *lim, const uint8_t key[16]);
 
 static inline void datum_socket_thread_client_count_decrement(T_DATUM_THREAD_DATA *my, int cid_who_left, bool not_already_locked) {
 	// compiler will optimize the if's away in most cases, since this is inline
@@ -185,6 +225,11 @@ static inline void datum_socket_thread_client_count_decrement(T_DATUM_THREAD_DAT
 	
 	// decrement connected client count for the thread
 	my->connected_clients--;
+	
+	if (my->client_data[cid_who_left].ip_counted) {
+		my->client_data[cid_who_left].ip_counted = false;
+		datum_ip_limiter_release(&my->app->ip_limiter, my->client_data[cid_who_left].ip_key);
+	}
 	
 	// if the ID we dropped is less than the expected next, drop it down to speed that up
 	if (cid_who_left < my->next_open_client_index) {
