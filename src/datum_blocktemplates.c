@@ -104,6 +104,13 @@ int datum_template_init(void) {
 	char *temp = NULL, *ptr = NULL;
 	int i,j;
 	
+	// Template keys come from libsodium, and a gateway with no pool never gets
+	// as far as datum_protocol_init's call.
+	if (sodium_init() < 0) {
+		DLOG_FATAL("libsodium initialization failed");
+		return -1;
+	}
+	
 	template_data = (T_DATUM_TEMPLATE_DATA *)calloc(sizeof(T_DATUM_TEMPLATE_DATA),MAX_TEMPLATES_IN_MEMORY+1);
 	if (!template_data) {
 		DLOG_FATAL("Could not allocate RAM for in-memory template data. :( (1)");
