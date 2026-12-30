@@ -96,6 +96,8 @@ const T_DATUM_CONFIG_ITEM datum_config_options[] = {
 		.required = false, .ptr = &datum_config.stratum_v1_max_clients, 				.default_int = 1024 },
 	{ .var_type = DATUM_CONF_INT, 		.category = "stratum", 		.name = "trust_proxy",		.description = "Enable support for the PROXY protocol, trusting up to the specified number of levels deep of proxies (-1 to disable entirely)",
 		.required = false, .ptr = &datum_config.stratum_v1_trust_proxy, 	.default_int = -1 },
+	{ .var_type = DATUM_CONF_INT, 		.category = "stratum", 		.name = "listen_backlog",			.description = "Pending connection queue length for the Stratum listener (1-65535; the kernel may cap it at net.core.somaxconn)",
+		.required = false, .ptr = &datum_config.stratum_v1_listen_backlog, 			.default_int = 1024 },
 	{ .var_type = DATUM_CONF_DIFFICULTY, .category = "stratum", 		.name = "vardiff_min",				.description = "Work difficulty floor (integer or quoted decimal with SI suffix)",
 		.required = false, .ptr = &datum_config.stratum_v1_vardiff_min, 				.default_int = 1024 },
 	{ .var_type = DATUM_CONF_INT, 		.category = "stratum", 		.name = "vardiff_target_shares_min",.description = "Adjust work difficulty to target this many shares per minute",
@@ -716,6 +718,11 @@ int datum_read_config(const char *conffile) {
 	
 	if (datum_config.stratum_v1_vardiff_min < 1) {
 		DLOG_FATAL("Stratum server stratum.vardiff_min must be at least 1 (suggest at least 1024, but more likely 32768)");
+		return 0;
+	}
+	
+	if (datum_config.stratum_v1_listen_backlog < 1 || datum_config.stratum_v1_listen_backlog > 65535) {
+		DLOG_FATAL("Stratum server stratum.listen_backlog must be between 1 and 65535 (suggest 1024)");
 		return 0;
 	}
 	

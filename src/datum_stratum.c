@@ -172,6 +172,7 @@ void *datum_stratum_v1_socket_server(void *arg) {
 	app->max_clients_thread = datum_config.stratum_v1_max_clients_per_thread;
 	app->max_threads = datum_config.stratum_v1_max_threads;
 	app->max_clients = datum_config.stratum_v1_max_clients;
+	app->listen_backlog = datum_config.stratum_v1_listen_backlog;
 	
 	// Our memory rationale here is to do as few dynamic allocations as possible.
 	// We'll also never give up this memory, so no heap fragmentation risk.

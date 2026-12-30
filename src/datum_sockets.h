@@ -116,6 +116,9 @@ typedef struct {
 	// Maximum number of total clients for the server
 	int max_clients;
 	
+	// Pending connection queue length passed to listen()
+	int listen_backlog;
+	
 	// Memory allocated by the app before starting the listener for max_threads worth of thread data
 	// TODO: Dynamically allocate client_data and events
 	T_DATUM_THREAD_DATA *datum_threads;
@@ -165,7 +168,7 @@ typedef struct T_DATUM_THREAD_DATA {
 	void *app_thread_data;
 } T_DATUM_THREAD_DATA;
 
-bool datum_sockets_setup_listening_sockets(const char *purpose, const char *addr, uint16_t port, int *out_socks, size_t *inout_socks_n);
+bool datum_sockets_setup_listening_sockets(const char *purpose, const char *addr, uint16_t port, int backlog, int *out_socks, size_t *inout_socks_n);
 void *datum_gateway_listener_thread(void *arg);
 [[nodiscard]] bool datum_socket_set_nonblock(int sock);
 [[nodiscard]] bool datum_socket_setoptions(int sock);
