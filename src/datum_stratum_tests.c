@@ -37,7 +37,9 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sodium.h>
 
+#include "datum_blocktemplates.h"
 #include "datum_conf.h"
 #include "datum_jsonrpc.h"
 #include "datum_pow.h"
@@ -172,6 +174,150 @@ static void datum_blake2b_unmasked_block_tests(void) {
 	datum_test(datum_stratum_share_is_unmasked_block(&job, hash));
 	block_template.abw_enabled = true;
 	datum_test(!datum_stratum_share_is_unmasked_block(&job, hash));
+}
+
+// Raw hash (little-endian) with exactly `zeros` leading zero bits and the
+// rest from the deterministic stream.
+static void datum_test_raw_share_hash(unsigned char *raw, unsigned int zeros,
+	const unsigned char *seed, uint64_t n) {
+	unsigned char s[randombytes_SEEDBYTES];
+	memcpy(s, seed, sizeof(s));
+	memcpy(s, &n, sizeof(n));
+	randombytes_buf_deterministic(raw, 32, s);
+	for (unsigned int b = 0; b < zeros; b++) {
+		raw[31 - b / 8] &= (unsigned char)~(0x80U >> (b % 8));
+	}
+	raw[31 - zeros / 8] |= (unsigned char)(0x80U >> (zeros % 8));
+}
+
+static unsigned int datum_test_leading_zero_bits(const unsigned char *h) {
+	unsigned int n = 0;
+	for (int i = 31; i >= 0; i--) {
+		if (!h[i]) { n += 8; continue; }
+		for (unsigned char m = 0x80; m && !(h[i] & m); m >>= 1) n++;
+		break;
+	}
+	return n;
+}
+
+static void datum_blake2b_local_xor_tests(void) {
+	T_DATUM_TEMPLATE_DATA tdata, tdata2;
+	T_DATUM_STRATUM_JOB job;
+	unsigned char c_null[32], c_local[32], c_pooled[32];
+	unsigned char expect_hash[32], raw[32], masked[32], block_hash[32];
+	unsigned char seed[randombytes_SEEDBYTES] = { 0x5a, 0x1e };
+	static const unsigned char zero16[16] = {0};
+	const uint8_t pot = 14; // 70T on mainnet = 2^46 in hasher units
+	const unsigned int clear_bits = datum_blake2b_abw_clear_bits(pot);
+	
+	datum_test(clear_bits == 46);
+	
+	// Template setup draws a fresh non-null key and commits to its hash.
+	memset(&tdata, 0, sizeof(tdata));
+	memset(&tdata2, 0, sizeof(tdata2));
+	datum_test(datum_template_local_xor_setup(&tdata, true));
+	datum_test(datum_template_local_xor_setup(&tdata2, true));
+	datum_test(tdata.local_xor_enabled && tdata2.local_xor_enabled);
+	datum_test(memcmp(tdata.local_xor_key, zero16, 16) != 0);
+	datum_test(memcmp(tdata.local_xor_key, tdata2.local_xor_key, 16) != 0);
+	datum_test(datum_blake2b_xor_key_hash(expect_hash, tdata.local_xor_key));
+	datum_test(!memcmp(expect_hash, tdata.local_xor_key_hash, 32));
+	// Disabling wipes the key, so a reused slot never keeps an old one.
+	datum_test(datum_template_local_xor_setup(&tdata2, false));
+	datum_test(!tdata2.local_xor_enabled);
+	datum_test(!memcmp(tdata2.local_xor_key, zero16, 16));
+	
+	// Commitment: local work commits to the gateway key hash; pooled work
+	// on the same template never does.
+	memset(&job, 0, sizeof(job));
+	tdata.version = 0x20000000;
+	tdata.height = 987746;
+	tdata.bits_uint = 0x1d00ffff;
+	tdata.txn_count = 1;
+	job.block_template = &tdata;
+	job.blake2b_time_on_wire = 1000;
+	job.coinbase[0].coinb1_len = 20;
+	job.coinbase[0].coinb2_len = 8;
+	memset(job.coinbase[0].coinb1_bin, 0x11, 20);
+	memset(job.coinbase[0].coinb2_bin, 0x22, 8);
+	job.target_pot_index = 4;
+	datum_test(datum_stratum_job_uses_local_xor(&job));
+	datum_test(datum_stratum_job_blake2b_commitment(&job, &job.coinbase[0], false, pot, c_local, NULL));
+	tdata.local_xor_enabled = false;
+	datum_test(!datum_stratum_job_uses_local_xor(&job));
+	datum_test(datum_stratum_job_blake2b_commitment(&job, &job.coinbase[0], false, pot, c_null, NULL));
+	datum_test(memcmp(c_local, c_null, 32) != 0);
+	tdata.local_xor_enabled = true;
+	job.is_datum_job = true;
+	datum_test(!datum_stratum_job_uses_local_xor(&job));
+	datum_test(datum_stratum_job_blake2b_commitment(&job, &job.coinbase[0], false, pot, c_pooled, NULL));
+	datum_test(!memcmp(c_pooled, c_null, 32));
+	job.is_datum_job = false;
+	
+	// The local mask matches the consensus hash with the key in the header.
+	{
+		unsigned char work[80], h_key[32], h_raw[32];
+		memset(work, 0x33, sizeof(work));
+		datum_test(datum_blake2b_pow_hash_le(h_raw, work, zero16, 0));
+		datum_test(datum_blake2b_pow_hash_le(h_key, work, tdata.local_xor_key, clear_bits));
+		datum_test(datum_blake2b_apply_xor_mask_le(masked, h_raw, tdata.local_xor_key, clear_bits));
+		datum_test(!memcmp(masked, h_key, 32));
+	}
+	
+	// Hiding: block target with 50 leading zero bits (harder than the
+	// 46-bit share). Over templates (keys the hasher never sees), block
+	// status must not depend on the raw hash the hasher computed.
+	memset(job.block_target, 0, 32);
+	job.block_target[31 - 50 / 8] = 0x3f; // bits 50.. set: target < 2^206
+	memset(job.block_target, 0xff, 31 - 50 / 8);
+	{
+		const uint64_t n = 40000;
+		uint64_t blocks = 0, raw_blocks = 0, both = 0;
+		for (uint64_t k = 0; k < n; k++) {
+			// Shares with 46..49 leading zero bits; raw ones with >=50 would
+			// be "blocks" to a hasher reading the unmasked hash.
+			datum_test(datum_template_local_xor_setup(&tdata, true));
+			datum_test_raw_share_hash(raw, clear_bits + (unsigned int)(k % 5), seed, k);
+			const bool raw_block = compare_hashes(raw, job.block_target) <= 0;
+			const bool is_block = datum_stratum_share_is_local_xor_block(&job, raw, pot, block_hash);
+			datum_test(!datum_stratum_share_is_unmasked_block(&job, raw));
+			// The prefix a hasher can verify stays intact.
+			datum_test(datum_test_leading_zero_bits(block_hash) >= clear_bits);
+			raw_blocks += raw_block;
+			blocks += is_block;
+			both += raw_block && is_block;
+		}
+		// Expected: masked bits past 46 are uniform, so P(block) ~ 2^-4.
+		datum_test(blocks > n / 16 - n / 80 && blocks < n / 16 + n / 80);
+		// Raw "blocks" (k%5==4, 1/5 of shares) are masked blocks at the
+		// same base rate, i.e. independent of what the hasher sees.
+		datum_test(raw_blocks == n / 5);
+		datum_test(both > raw_blocks / 16 - raw_blocks / 40 && both < raw_blocks / 16 + raw_blocks / 40);
+	}
+	
+	// Share target easier than the network target: every share is a block,
+	// exactly as without the mask, so no blocks are lost.
+	memset(job.block_target, 0xff, 32);
+	job.block_target[31] = 0x7f;
+	datum_test(datum_template_local_xor_setup(&tdata, true));
+	datum_test_raw_share_hash(raw, clear_bits, seed, 7);
+	datum_test(datum_stratum_share_is_local_xor_block(&job, raw, pot, block_hash));
+	datum_test(memcmp(block_hash, raw, 32) != 0);
+	// Not local work: never classified with the local key.
+	tdata.local_xor_enabled = false;
+	datum_test(!datum_stratum_share_is_local_xor_block(&job, raw, pot, block_hash));
+	datum_test(datum_stratum_share_is_unmasked_block(&job, raw));
+	
+	// The header carries the real key and clear bits for consensus.
+	{
+		unsigned char hdr[DATUM_BLAKE2B_BLOCK_HEADER_SIZE];
+		unsigned char z[32] = {0};
+		datum_blake2b_serialize_block_header(hdr, 0x20000000, z, z, 1000,
+			0x1d00ffff, z, z, z, 2, 0, (uint8_t)clear_bits,
+			tdata.local_xor_key, 987746, z);
+		datum_test(hdr[DATUM_BLAKE2B_HEADER_XOR_CLEAR_BITS_OFFSET] == 46);
+		datum_test(!memcmp(hdr + DATUM_BLAKE2B_HEADER_XOR_KEY_OFFSET, tdata.local_xor_key, 16));
+	}
 }
 
 static void datum_blake2b_h_not_zero_tests(void) {
@@ -701,6 +847,7 @@ void datum_stratum_tests(void) {
 	datum_blake2b_h_not_zero_tests();
 	datum_blake2b_client_pot_commitment_tests();
 	datum_blake2b_unmasked_block_tests();
+	datum_blake2b_local_xor_tests();
 	datum_stratum_abw_block_request_tests();
 	datum_blake2b_refresh_time_offset_tests();
 	datum_block_coinbase_witness_tests();
